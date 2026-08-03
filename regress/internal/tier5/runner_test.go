@@ -1,15 +1,137 @@
 package tier5
 
-import "testing"
+import (
+	"context"
+	"reflect"
+	"testing"
+	"time"
 
-func TestCaseMatches(t *testing.T) {
-	if !caseMatches("", "T5.1-tcprepair-privileged") {
-		t.Fatal("empty filter should match")
+	"github.com/FrankoonG/rendr/regress/internal/manifest"
+	"github.com/FrankoonG/rendr/regress/internal/report"
+)
+
+var orderedCaseIDs = []string{
+	"T5.1-tcprepair-privileged",
+	"T5.2-gvisor-privileged",
+	"T5.3-tcprepair-unprivileged",
+	"T5.4-gvisor-unprivileged",
+	"T5.5-tcprepair-gvisor-fallback-unprivileged",
+	"T5.6-gvisor-packet-carrier-unprivileged",
+}
+
+func TestRunReportsSelectionFailures(t *testing.T) {
+	tests := []struct {
+		name string
+		opts Options
+		want string
+	}{
+		{
+			name: "missing",
+			opts: Options{Case: "T5.missing"},
+			want: `T5 case selection failed for case="T5.missing" from-case="": manifest: no case matched --case="T5.missing"`,
+		},
+		{
+			name: "ambiguous",
+			opts: Options{Case: orderedCaseIDs[0], FromCase: orderedCaseIDs[1]},
+			want: `T5 case selection failed for case="T5.1-tcprepair-privileged" from-case="T5.2-gvisor-privileged": manifest: --case and --from-case are mutually exclusive`,
+		},
 	}
-	if !caseMatches("T5.3-tcprepair-unprivileged", "T5.3-tcprepair-unprivileged") {
-		t.Fatal("exact filter should match")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			suite := report.New()
+			Run(context.Background(), suite, "", tt.opts)
+			if len(suite.Cases) != 1 {
+				t.Fatalf("reported cases = %v, want one selection failure", suite.Cases)
+			}
+			got := suite.Cases[0]
+			if got.Name != "T5-case-filter" || got.Tier != "T5" || got.Failure != tt.want {
+				t.Fatalf("selection failure = %+v, want T5-case-filter failure %q", got, tt.want)
+			}
+		})
 	}
-	if caseMatches("T5.4-gvisor-unprivileged", "T5.3-tcprepair-unprivileged") {
-		t.Fatal("different case should not match")
+}
+
+func TestAddLinuxOnlySkipPreservesSelectedCases(t *testing.T) {
+	defs, err := selectCaseDefs(Options{FromCase: orderedCaseIDs[3]})
+	if err != nil {
+		t.Fatal(err)
 	}
+	suite := report.New()
+	for _, def := range defs {
+		addLinuxOnlySkip(suite, def)
+	}
+	got := make([]string, len(suite.Cases))
+	for i, rc := range suite.Cases {
+		got[i] = rc.Name
+		if rc.SkipReason != "Linux only" || rc.Failure != "" {
+			t.Fatalf("case %s = %+v, want Linux-only skip", rc.Name, rc)
+		}
+	}
+	if want := orderedCaseIDs[3:]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("reported IDs = %v, want %v", got, want)
+	}
+}
+
+func TestSpecsOrdered(t *testing.T) {
+	specs := Specs()
+	if got := specIDs(specs); !reflect.DeepEqual(got, orderedCaseIDs) {
+		t.Fatalf("Specs IDs = %v, want %v", got, orderedCaseIDs)
+	}
+	if err := manifest.Validate(specs); err != nil {
+		t.Fatalf("Specs validation failed: %v", err)
+	}
+	wantBudgets := []time.Duration{3 * time.Minute, 2 * time.Minute, 2 * time.Minute, 2 * time.Minute, 2 * time.Minute, 2 * time.Minute}
+	for i, spec := range specs {
+		if !spec.Mandatory || spec.Suite != manifest.SuiteNormal || spec.Budget != wantBudgets[i] {
+			t.Errorf("Specs()[%d] = %+v, want mandatory normal-suite budget %s", i, spec, wantBudgets[i])
+		}
+	}
+}
+
+func TestSelectCaseDefs(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    Options
+		want    []string
+		wantErr bool
+	}{
+		{name: "exact", opts: Options{Case: orderedCaseIDs[2]}, want: orderedCaseIDs[2:3]},
+		{name: "inclusive resume", opts: Options{FromCase: orderedCaseIDs[4]}, want: orderedCaseIDs[4:]},
+		{name: "missing exact", opts: Options{Case: "T5.missing"}, wantErr: true},
+		{name: "missing resume", opts: Options{FromCase: "T5.missing"}, wantErr: true},
+		{name: "ambiguous", opts: Options{Case: orderedCaseIDs[0], FromCase: orderedCaseIDs[1]}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defs, err := selectCaseDefs(tt.opts)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("selection succeeded, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := defIDs(defs); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("selected IDs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func specIDs(specs []manifest.Spec) []string {
+	ids := make([]string, len(specs))
+	for i, spec := range specs {
+		ids[i] = spec.ID
+	}
+	return ids
+}
+
+func defIDs(defs []caseDef) []string {
+	ids := make([]string, len(defs))
+	for i, def := range defs {
+		ids[i] = def.spec.ID
+	}
+	return ids
 }
